@@ -1,6 +1,7 @@
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/device.hpp"   // primary_device() - the COPYBACK staging lives on the primary
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -66,6 +67,12 @@ bool RemoteExpertOpt::init(std::string& err) {
         const OnDevice on(p.remote->device_);
         if (!check(cudaMalloc((void**) &p.sum, MAXT * H * sizeof(float)), err)) return false;
     }
+    if (copyback_) {   // one ring in the primary's own video memory: combine's DMA landing spot (single window,
+                       // reused layer to layer - the per-layer flag handshake already serialises combine before
+                       // the next begin() re-zeroes h_sum_, and cs is in-order, so one buffer is enough)
+        const OnDevice on(primary_device());
+        if (!check(cudaMalloc((void**) &d_ring_, MAXT * H * sizeof(float)), err)) return false;
+    }
     return true;
 }
 
@@ -76,6 +83,7 @@ RemoteExpertOpt::~RemoteExpertOpt() {
         if (p.sum) cudaFree(p.sum);
         p.remote->remote_opt_ = nullptr;
     }
+    if (d_ring_) { const OnDevice on(primary_device()); cudaFree(d_ring_); d_ring_ = nullptr; }
     if (h_sum_) cudaFreeHost(h_sum_);
 }
 
@@ -124,6 +132,15 @@ void RemoteExpertOpt::copy_rows(float* dst, const float* src, int token_begin, i
 void RemoteExpertOpt::combine(float* dst, float* scratch, int token_begin, int tokens,
                        const uint32_t* skip, uint32_t ring, void* stream) const {
     const float* sum = m_sum_ + token_begin * H;
+    if (copyback_) {
+        // COPYBACK return shape: DMA the summed window into the primary's OWN video memory once (the copy
+        // engine, coalesced - it does not use an SM), then read it locally below. The default instead has
+        // the kernels below read the mapped host accumulator element-by-element over PCIe. Same single
+        // crossing of the cards, but landed in HBM where the reads are cheap instead of pulled across.
+        cudaMemcpyAsync(d_ring_, h_sum_ + token_begin * H, (size_t) tokens * H * sizeof(float),
+                        cudaMemcpyHostToDevice, (cudaStream_t) stream);
+        sum = d_ring_;
+    }
     if (skip) {
         // An all-primary device-planned group bypasses the host: ignore its stale sum.
         strata::kernels::copy_or_zero_from_mapped(scratch, sum, tokens * H, skip, ring, stream);
