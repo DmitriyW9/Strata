@@ -1,0 +1,92 @@
+#version 450
+
+// Strata Vulkan helper: one MoE expert's verify-window rows.
+// R[base .. m) = A[base .. m) x W[slot]^T, K = n_embd, N = the expert's width
+// (both multiples of 32; the verify window is <= 16 rows, so the grid is (1, N/32)).
+//
+// W : weight arena in the compute card's VRAM, one f32 blob per expert, row-major
+//     [N][K] (slot * n * k). The blob comes from Strata's expert tier: the engine
+//     keeps expert weights host-side and its CUDA kernels read them transposed
+//     (row = output column) - same here.
+// A : activation rows in host memory read over PCIe - mapped page-locked, exactly
+//     how Strata's --peer-device tier keeps its input rows today.
+// R : the result rows, one of three buffers depending on the return path measured:
+//     HOST     - the compute card's own host-visible memory (the row today's peer
+//                tier leaves behind, without the CUDA round trip),
+//     COPYBACK - the compute card's VRAM, then a copy-engine push into the owner
+//                card's arena (a write across the card),
+//     HIDDEN   - the OWNER card's arena itself, imported as a dma-buf (patched
+//                nvidia-drm, peer_vidmem_dmabuf=1; how-to-enable-p2p-on-nvidia-gpus
+//                docs/volta-dmabuf.md): the epilogue writes the rows straight into
+//                the other GPU's video memory.
+// seq: pinned control words; word 0 holds the request number the host wrote before
+//     submitting, word 1 echoes it after the rows are down (the host spins on it).
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(std430, binding = 0) readonly buffer W { float w[]; };
+layout(std430, binding = 1) readonly buffer A { float a[]; };
+layout(std430, binding = 2) buffer R { float r[]; };
+layout(std430, binding = 3) buffer Seq { uint seq[]; };
+
+layout(push_constant) uniform Pc {
+    uint slot;    // weight-arena slot (expert)
+    uint base;    // this request's first row
+    uint m;       // one past the last valid row
+    uint k;       // input width  (n_embd)
+    uint n;       // output width (n_ff)
+    uint kTiles;  // k / 32
+};
+
+// Tiles of a 16-row block: A [16 rows][32 k] (padded by 1 against bank conflicts),
+// W transposed [32 k][32 columns] (padded by 1: the inner loop reads a fixed k row).
+shared float as_[16][33];
+shared float wsT_[32][33];
+
+void main() {
+    const uint b = gl_WorkGroupID.x;      // block of 16 rows (grid x = 1 for <= 16)
+    const uint nb = gl_WorkGroupID.y;     // block of 32 output columns
+    const uint t = gl_LocalInvocationIndex;
+    const uint lr = t & 15u;              // tile row
+    const uint lc0 = (t >> 4) * 4u;       // first of this thread's 4 tile columns
+
+    const uint first = base + b * 16u;    // this block's first absolute row
+    const uint row = first + lr;
+    const int live = int(m) - int(first); // rows this block reads from A
+    const bool rv = row < m;
+
+    const uint wbase = (slot * n + nb * 32u) * k;  // blob [N][K]: column (nb*32 + c) is row c
+    const uint rbase = row * n;
+
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    for (uint kt = 0u; kt < kTiles; kt++) {
+        const uint kb = kt * 32u;
+        // load the W tile: 32 columns x 32 k, stored transposed. A tile: rows x 32 k.
+        for (uint q = t; q < 32u * 32u; q += 128u) {
+            const uint c = q >> 5, kk = q & 31u;
+            wsT_[kk][c] = w[wbase + c * k + kb + kk];
+        }
+        for (uint q = t; q < 16u * 32u; q += 128u) {
+            const uint r0 = q >> 5, kk = q & 31u;
+            as_[r0][kk] = (int(r0) < live) ? a[(first + r0) * k + kb + kk] : 0.0;
+        }
+        barrier();
+        for (uint kk = 0u; kk < 32u; kk++) {
+            const float av = as_[lr][kk];
+            acc0 += av * wsT_[kk][lc0 + 0u];
+            acc1 += av * wsT_[kk][lc0 + 1u];
+            acc2 += av * wsT_[kk][lc0 + 2u];
+            acc3 += av * wsT_[kk][lc0 + 3u];
+        }
+        barrier();
+    }
+    if (rv) {
+        const uint c = nb * 32u + lc0;
+        r[rbase + c + 0u] = acc0;
+        r[rbase + c + 1u] = acc1;
+        r[rbase + c + 2u] = acc2;
+        r[rbase + c + 3u] = acc3;
+    }
+    barrier();
+    if (t == 0u) seq[1] = seq[0];  // the rows of this tile were posted before this word
+}

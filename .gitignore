@@ -129,3 +129,10 @@ node_modules/
 .tmp-ref/
 
 
+
+# vk-helper build outputs (tools/vk-helper/Makefile: binaries and the generated SPIR-V header)
+/tools/vk-helper/cuda_probe
+/tools/vk-helper/vk-helper-demo
+/tools/vk-helper/strata-vk-peer
+/tools/vk-helper/expert.spv
+/tools/vk-helper/expert_spv.h

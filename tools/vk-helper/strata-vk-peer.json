@@ -1,0 +1,10 @@
+{
+  "exe": "/home/dmitriy/projects/ai/LLM/Strata/engine-cuda12/strata-vk-peer",
+  "args": ["--k", "2560", "--n", "640", "--slots", "8", "--rows-per-req", "16", "--reps", "300"],
+  "cwd": "/home/dmitriy/projects/ai/LLM/Strata",
+  "log": "/home/dmitriy/projects/ai/LLM/Strata/strata-vk-peer.log",
+  "model_name": "flash-next-vk-peer-tier",
+  "cuda": 12,
+  "gpu": [0, 1],
+  "_note": "BENCHMARK engine, not a chat server. It measures the Hidden-GEM expert tier (Vulkan peer GEMM over an exported dma-buf) at the flash_next geometry and prints a report - it does not serve tokens, so terminal/serve/server.py does not run it (that registry only knows mock/strata). Run it directly: ./run-vk-peer.sh [flags]. Here for parity with the strata-*.json configs. Defaults shown; --check validates the pair + dma-buf import and exits 0/1. Needs the patched nvidia-drm (peer_vidmem_dmabuf=1)."
+}
