@@ -11,6 +11,8 @@
   "/home/dmitriy/projects/ai/LLM/Strata/terminal/data/expert-profile.bin",
   "--expert-cache",
   "auto",
+  "--vk-expert-cache",
+  "auto",
   "--prefill",
   "auto",
   "--spec",
@@ -41,8 +43,8 @@
  ],
  "cwd": "/home/dmitriy/projects/ai/LLM/Strata",
  "tokenizer": "/home/dmitriy/projects/ai/LLM/Strata-data/packs/ud-q4_k_xl/tokenizer",
- "model_name": "qwen3.8-flash-next-ud-q4_k_xl-copyback",
- "log": "/home/dmitriy/projects/ai/LLM/Strata/strata-ud-q4_k_xl.v100-4070S.copyback.log",
+ "model_name": "qwen3.8-flash-next-ud-q4_k_xl-copyback-vk",
+ "log": "/home/dmitriy/projects/ai/LLM/Strata/strata-ud-q4_k_xl.v100-4070S.copyback.vk.log",
  "lib_dirs": [
   "/usr/local/cuda-12.9/bin",
   "/usr/local/cuda-12.9/lib64"
