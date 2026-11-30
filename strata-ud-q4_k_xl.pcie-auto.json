@@ -1,5 +1,5 @@
 {
- "exe": "/home/dmitriy/projects/ai/LLM/Strata/engine-cuda12/strata",
+ "exe": "/home/dmitriy/projects/ai/LLM/Strata/build-0222-deploy/strata",
  "args": [
   "--pack",
   "/home/dmitriy/projects/ai/LLM/Strata-data/packs/ud-q4_k_xl",
