@@ -1,0 +1,46 @@
+#version 450
+
+// Down projection with f16 storage and a warp reduction (no cooperative matrix).
+//
+// For a helper GPU that has f16 arithmetic but no f16 cooperative-matrix forms: the
+// win here is memory, not tensor cores -- the weight arena is half the size, so the
+// resident expert set doubles and the streaming volume per row halves. One subgroup
+// computes one output element: each lane accumulates a strided slice of the dot
+// product over K (consecutive lanes read consecutive elements, so loads coalesce)
+// and the partials are reduced with subgroupAdd.
+//
+// The contract (full-row output at out + i*n_embd) is unchanged.
+
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) readonly buffer W { float16_t w[]; };
+layout(std430, binding = 1) readonly buffer A { float16_t a[]; };
+layout(std430, binding = 2) buffer Rout { float16_t r[]; };
+
+layout(push_constant) uniform Pc {
+    uint slot;
+    uint base;    // first dense row of this expert's group
+    uint m;       // one past the last valid row
+    uint k;       // n_embd
+    uint n;       // n_ff
+    uint kTiles;  // unused, kept so the push-constant layout matches the other variants
+};
+
+void main() {
+    const uint row = base + gl_WorkGroupID.x;  // dispatch: x = dense row, y = output column
+    const uint col = gl_WorkGroupID.y;
+    if (row >= m) return;  // m is one past the last valid row, like every other variant
+    const uint tid = gl_LocalInvocationIndex;
+    const uint wbase = (slot * n + col) * k;
+    const uint abase = row * k;
+    float sum = 0.0;
+    for (uint kb = tid; kb < k; kb += 32u)
+        sum += float(a[abase + kb]) * float(w[wbase + kb]);
+    sum = subgroupAdd(sum);
+    if (tid == 0u) r[row * n + col] = float16_t(sum);
+}

@@ -4,6 +4,9 @@
 # their order are those of the single-file CMakeLists.txt it was cut from (cleanup 5.4; the build graph is identical).
 
 # the GPU engine of the CUDA and HIP builds (strata_core, strata_kernels, strata_prefill, strata_engine, strata, the Qwen3.6 engine and their tests): shared by both backends
+# Captured at include time: inside a macro CMAKE_CURRENT_LIST_DIR names the CALLING file, and the
+# Vulkan block below needs this file's own directory (spv2h.cmake sits beside it).
+set(STRATA_GPU_ENGINE_CMAKE_DIR ${CMAKE_CURRENT_LIST_DIR})
 macro(strata_gpu_engine)
 if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_library(strata_core STATIC src/core/device.cu src/core/pinned.cu src/platform/memory.cpp src/platform/io_priority.cpp src/core/graph.cpp src/core/weights.cpp
@@ -316,6 +319,47 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/state_codec.cpp)   # --session-state-codec: conversation_file.cpp and conversation_state.cpp both call it
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+
+  # ---- the Vulkan expert tier (src/core/vk_experts.cpp, include/strata/core/vk_experts.hpp) ----
+  # A helper GPU's experts over Vulkan with the rows returned through host memory - the transport the
+  # CUDA peer tiers already use, measured in tools/vk-helper at ~7x the CPU pool on the verify shape.
+  # OPTIONAL by design: an engine without Vulkan headers, libvulkan or glslc builds byte-identical
+  # except that --vk-expert-cache reports "this build has no Vulkan expert tier" when used.  The
+  # shaders compile at build time (glslc -> spv2h.cmake -> vkgen/*.h, the tools/vk-helper xxd pattern):
+  # SPIR-V is not committed.  The source itself compiles either way: without STRATA_HAVE_VULKAN its
+  # methods are portable stubs, so expert_source.cpp links in both cases.
+  target_sources(strata_engine PRIVATE src/core/vk_experts.cpp)
+  find_package(Vulkan QUIET)
+  find_program(STRATA_GLSLC NAMES glslc HINTS $ENV{VULKAN_SDK}/bin)
+  if(Vulkan_FOUND AND STRATA_GLSLC)
+    set(_vkgen ${CMAKE_CURRENT_BINARY_DIR}/vkgen)
+    file(MAKE_DIRECTORY ${_vkgen})
+    # The three shader generations of each stage: f32 SIMT tiles, the f16 subgroup reduction and
+    # the f16 cooperative-matrix form (tools/vk-shaders/, the oracle in vk_kernels_test.cpp).
+    # vulkan1.3 is what the coopmat/subgroup SPIR-V needs (vulkan_memory_model), same as the harness.
+    foreach(_shader expert_gu expert_down expert_gu_cm expert_down_cm expert_gu_sg expert_down_sg)
+      set(_spv ${_vkgen}/${_shader}.spv)
+      set(_hdr ${_vkgen}/${_shader}_spv.h)
+      add_custom_command(OUTPUT ${_hdr}
+        COMMAND ${STRATA_GLSLC} --target-env=vulkan1.3 -O
+                ${CMAKE_CURRENT_SOURCE_DIR}/../tools/vk-shaders/${_shader}.comp
+                -o ${_spv}
+        COMMAND ${CMAKE_COMMAND} -DIN=${_spv} -DOUT=${_hdr} -DSYM=${_shader}_spv
+                -P ${STRATA_GPU_ENGINE_CMAKE_DIR}/spv2h.cmake
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../tools/vk-shaders/${_shader}.comp
+                ${STRATA_GPU_ENGINE_CMAKE_DIR}/spv2h.cmake
+        COMMENT "glslc: ${_shader}.comp -> ${_shader}_spv.h")
+      target_sources(strata_engine PRIVATE ${_hdr})
+    endforeach()
+    target_compile_definitions(strata_engine PUBLIC STRATA_HAVE_VULKAN=1)
+    target_include_directories(strata_engine PRIVATE ${CMAKE_CURRENT_BINARY_DIR})   # "vkgen/<shader>_spv.h"
+    target_link_libraries(strata_engine PUBLIC Vulkan::Vulkan)
+    message(STATUS "strata: the Vulkan expert tier is ENABLED (--vk-expert-cache)")
+  else()
+    message(STATUS "strata: the Vulkan expert tier is off (no Vulkan SDK component: "
+                   "Vulkan_FOUND=${Vulkan_FOUND} glslc=${STRATA_GLSLC})")
+  endif()
+
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     add_executable(host_graph_launch_test tests/core/host_graph_launch_test.cu)
     target_include_directories(host_graph_launch_test PRIVATE include)

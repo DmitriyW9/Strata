@@ -53,6 +53,7 @@ namespace strata::core {
 
 class PeerExperts;   // multi-GPU: the second GPU's expert tier (peer_experts.hpp)
 class RemoteExperts;
+class VkExperts;     // the Vulkan helper tier (vk_experts.hpp): same protocol, host-memory rows
 struct LoadStats;
 
 namespace detail {
@@ -562,6 +563,9 @@ struct ExpertDispatch {
     RouterLookahead* lookahead = nullptr;   ///< CS-T: warms the next layer's predicted file-tier experts
     RemoteExperts* remote[3] = {}; ///< optional CUDA1..3 tiers for otherwise CPU-served rows
     int remote_count = 0;
+    /// Optional Vulkan helper tier (vk_experts.hpp): the same protocol over Vulkan with the rows
+    /// returned through host memory.  Asked AFTER the CUDA tiers and takes only the entries they left.
+    VkExperts* vk = nullptr;
     int64_t n_expert = strata::kernels::cpu::NE;
 
     /// Counters, for the driver to report rather than for control flow.

@@ -1,0 +1,49 @@
+#version 450
+
+// SwiGLU gate/up with f16 storage and a warp reduction (no cooperative matrix).
+//
+// Companion to expert_down_sg.comp for a helper GPU with f16 arithmetic but no f16
+// cooperative-matrix forms. One subgroup computes one h element: it reduces the gate
+// dot product and the up dot product over K with subgroupAdd, then applies the SwiGLU
+// epilogue. The win over the f32 SIMT path is again the halved weight/activation arena.
+//
+// The contract (full-row output at out + i*n_embd) is unchanged.
+
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) readonly buffer W { float16_t w[]; };
+layout(std430, binding = 1) readonly buffer A { float16_t a[]; };
+layout(std430, binding = 2) buffer Hout { float16_t h[]; };
+
+layout(push_constant) uniform Pc {
+    uint slot;
+    uint base;
+    uint m;
+    uint k;       // n_ff
+    uint n;       // n_embd
+    uint kTiles;
+};
+
+void main() {
+    const uint row = base + gl_WorkGroupID.x;
+    const uint col = gl_WorkGroupID.y;
+    if (row >= m) return;  // m is one past the last valid row, like every other variant
+    const uint tid = gl_LocalInvocationIndex;
+    const uint gbase = (slot * 2u * n + col) * k;
+    const uint ubase = gbase + n * k;
+    const uint abase = row * k;
+    float g = 0.0, u = 0.0;
+    for (uint kb = tid; kb < k; kb += 32u) {
+        const float av = float(a[abase + kb]);
+        g += av * float(w[gbase + kb]);
+        u += av * float(w[ubase + kb]);
+    }
+    g = subgroupAdd(g);
+    u = subgroupAdd(u);
+    if (tid == 0u) h[row * n + col] = float16_t((g / (1.0 + exp(-g))) * u);
+}

@@ -1,0 +1,75 @@
+#version 450
+
+// Strata Vulkan expert tier: the down projection of one MoE expert.
+//
+//     out[d][r] = sum_j down_r[j] * h[d][j]   for dense rows d in [base, m), r in [0, n)
+//
+// The second stage of `s2_expert`: n = n_embd, k = n_ff, W = the expert's down rows [n_embd][n_ff]
+// (one blob per slot at slot * n * k).  h is the GU shader's pinned scratch; the result rows land in
+// the tier's pinned out arena at their DENSE index, and the host copies each dense row to the routed
+// row it belongs to (`original_row_`, exactly how the CUDA helper tier returns rows).
+//
+// The command buffer order GU -> DOWN on one queue orders the h rows: the down dispatch reads only
+// what the gate/up dispatch of the same layer wrote.
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(std430, binding = 0) readonly buffer W { float w[]; };
+layout(std430, binding = 1) readonly buffer A { float a[]; };
+layout(std430, binding = 2) buffer Rout { float r[]; };
+
+layout(push_constant) uniform Pc {
+    uint slot;
+    uint base;
+    uint m;
+    uint k;       // n_ff
+    uint n;       // n_embd
+    uint kTiles;  // k / 32
+};
+
+shared float as_[16][33];
+shared float wsT_[32][33];
+
+void main() {
+    const uint b = gl_WorkGroupID.x;
+    const uint nb = gl_WorkGroupID.y;
+    const uint t = gl_LocalInvocationIndex;
+    const uint lr = t & 15u;
+    const uint lc0 = (t >> 4) * 4u;
+
+    const uint first = base + b * 16u;
+    const uint row = first + lr;
+    const int live = int(m) - int(first);
+    const bool rv = row < m;
+
+    const uint wbase = (slot * n + nb * 32u) * k;
+    const uint rbase = row * n;
+
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    for (uint kt = 0u; kt < kTiles; kt++) {
+        const uint kb = kt * 32u;
+        for (uint q = t; q < 32u * 32u; q += 128u) {
+            const uint c = q >> 5, kk = q & 31u;
+            wsT_[kk][c] = w[wbase + c * k + kb + kk];
+        }
+        for (uint q = t; q < 16u * 32u; q += 128u) {
+            const uint r0 = q >> 5, kk = q & 31u;
+            as_[r0][kk] = (int(r0) < live) ? a[(first + r0) * k + kb + kk] : 0.0;
+        }
+        barrier();
+        for (uint kk = 0u; kk < 32u; kk++) {
+            const float av = as_[lr][kk];
+            acc0 += av * wsT_[kk][lc0 + 0u];
+            acc1 += av * wsT_[kk][lc0 + 1u];
+            acc2 += av * wsT_[kk][lc0 + 2u];
+            acc3 += av * wsT_[kk][lc0 + 3u];
+        }
+        barrier();
+    }
+    if (rv) {
+        const uint c = nb * 32u + lc0;
+        r[rbase + c + 0u] = acc0;
+        r[rbase + c + 1u] = acc1;
+        r[rbase + c + 2u] = acc2;
+        r[rbase + c + 3u] = acc3;
+    }
+}

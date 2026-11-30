@@ -1,0 +1,57 @@
+#version 450
+
+// Cooperative-matrix down projection (f16 weights + activations, f32 accumulate).
+//
+// expert_down.comp with the f32 SIMT inner loop replaced by a 16x16x16 cooperative
+// matrix over K. The f32 accumulator is staged in shared and written back f16, with
+// rows past m skipped: a short expert group must not clobber the dense rows another
+// workgroup owns (the coopmat store cannot be masked per row). K (n_embd) is a
+// multiple of 16. Contract unchanged: one row per dense token in the A arena.
+
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : enable
+
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) readonly buffer W { float16_t w[]; };
+layout(std430, binding = 1) readonly buffer A { float16_t a[]; };
+layout(std430, binding = 2) buffer Rout { float16_t r[]; };
+
+layout(push_constant) uniform Pc {
+    uint slot;
+    uint base;    // this expert's first dense row
+    uint m;       // one past its last valid row
+    uint k;       // n_embd
+    uint n;       // n_ff
+    uint kTiles;  // k / 16
+};
+
+shared float sacc[16 * 16];
+
+void main() {
+    const uint rb = gl_WorkGroupID.x; // 16-row slice within the group
+    const uint nb = gl_WorkGroupID.y; // 16 down rows
+    const uint rowbase = base + rb * 16u;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    const uint wbase = slot * n * k + nb * 16u * k;
+    const uint abase = rowbase * k;
+    for (uint kt = 0u; kt < kTiles; kt++) {
+        const uint koff = kt * 16u;
+        coopMatLoad(ma, a, abase + koff, k, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mb, w, wbase + koff, k, gl_CooperativeMatrixLayoutColumnMajor);
+        acc = coopMatMulAdd(ma, mb, acc);
+    }
+    coopMatStore(acc, sacc, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint i = gl_LocalInvocationIndex; i < 16u * 16u; i += 32u) {
+        const uint rr = i >> 4u, cc = i & 15u;
+        if (rowbase + rr >= m) continue; // tail rows belong to no group in this launch
+        r[(rowbase + rr) * n + nb * 16u + cc] = float16_t(sacc[i]);
+    }
+}

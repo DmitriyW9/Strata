@@ -68,6 +68,7 @@
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/uma_cache.hpp"
 #include "strata/core/remote_experts.hpp"
+#include "strata/core/vk_experts.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
@@ -939,6 +940,8 @@ struct Options {
     std::array<bool, 3> expert_cache_remote_auto{};
     bool remote_expert_opt = false; ///< optional optimization of the existing remote-expert decode path
     bool remote_expert_copyback = false; ///< return the summed expert rows by one DMA into the primary's VRAM instead of a mapped-host read
+    int vk_expert_cache = 0;     ///< --vk-expert-cache N|auto: a Vulkan tier on the helper card, N expert slots
+    int vk_expert_device = -1;   ///< the CUDA device whose PCI address the Vulkan tier opens (default: the first helper)
     std::string expert_cache_remote_placement = "stripe"; ///< stripe experts or assign complete layers to CUDA1..3
     bool expert_cache_cpu_order = false;
     /// **R4.2g.  ROUND 328 MEASURED THAT THE GLOBAL ADMISSION POLICY CANNOT WORK, AND THIS IS THE FIX.**
@@ -1468,6 +1471,14 @@ void usage() {
                  "  --remote-expert-copyback  with --remote-expert-opt: land the summed helper rows in\n"
                  "                       the primary's VRAM with one copy-engine DMA and read them there,\n"
                  "                       instead of reading the mapped host accumulator element-wise\n"
+                 "  --vk-expert-cache N|auto  a helper-GPU expert tier over VULKAN: the card named by\n"
+                 "                       --vk-expert-device holds N experts (or as many as fit) as f32\n"
+                 "                       weights and computes their rows, returned through host memory -\n"
+                 "                       no CUDA P2P and no patched driver needed (tools/vk-helper).\n"
+                 "                       Takes the entries the CUDA helper tiers left; needs the expert\n"
+                 "                       cache and profile.  Engine builds without Vulkan refuse it.\n"
+                 "  --vk-expert-device N  the CUDA device whose Vulkan device the tier opens (default:\n"
+                 "                       the first helper, CUDA1 on one-GPU-primary setups)\n"
                  "  --expert-cache-remote-placement stripe|layer  distribute expert ranks or whole\n"
                  "                       layers across CUDA1..3 (default: stripe)\n"
                  "  --peer-device N      a second GPU as an adaptive expert-cache tier (rows over P2P; it also\n"
@@ -4050,6 +4061,11 @@ int main(int argc, char** argv) {
         }
         else if (a == "--remote-expert-opt") o.remote_expert_opt = true;
         else if (a == "--remote-expert-copyback") o.remote_expert_copyback = true;
+        else if (a == "--vk-expert-cache") {
+            const std::string v = next("--vk-expert-cache");
+            o.vk_expert_cache = v == "auto" ? std::numeric_limits<int>::max() : std::atoi(v.c_str());
+        }
+        else if (a == "--vk-expert-device") o.vk_expert_device = std::atoi(next("--vk-expert-device"));
         else if (a == "--expert-cache-remote-placement")
             o.expert_cache_remote_placement = next("--expert-cache-remote-placement");
         else if (a == "--vram-reserve-mib") { o.vram_reserve_mib = std::atoi(next("--vram-reserve-mib")); o.vram_reserve_given = true; }
@@ -4938,7 +4954,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     const bool remote_caches = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 ||
-                               o.expert_cache_remote[2] > 0;
+                               o.expert_cache_remote[2] > 0 || o.vk_expert_cache > 0;
     // A layer split keeps the resident RAM mode: every stage's GPU cache is left out of the RAM copy, and an adaptive
     // swap copies an evicted expert back from the card that owns its layer (resident_stage_swaps).
     // The helper-GPU caches are allowed beside the resident RAM mode too: their experts are left out of the RAM copy
@@ -5350,6 +5366,22 @@ int main(int argc, char** argv) {
     if (o.remote_expert_copyback && !o.remote_expert_opt) {
         std::fprintf(stderr, "strata generate: --remote-expert-copyback needs --remote-expert-opt\n");
         return 2;
+    }
+    if (o.vk_expert_cache > 0) {
+        if (!o.serve) {
+            std::fprintf(stderr, "strata generate: --vk-expert-cache requires --serve\n");
+            return 2;
+        }
+        if (o.peer_device >= 1) {
+            std::fprintf(stderr, "strata generate: --vk-expert-cache is not with --peer-device "
+                                 "(both put the second card's expert tier in the same place)\n");
+            return 2;
+        }
+        if (o.expert_profile.empty() || o.expert_cache == 0) {
+            std::fprintf(stderr, "strata generate: --vk-expert-cache needs --expert-profile and a "
+                                 "CUDA0 expert cache (the tier holds what the primary cache does not)\n");
+            return 2;
+        }
     }
     // the peer tier is the second card's only user: a layer split or a remote expert cache would put a second engine
     // part (and a second copy of the same experts) on it
@@ -10412,6 +10444,66 @@ int main(int argc, char** argv) {
     }
 
     if (remote_opt && !remote_opt->init(err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+
+    // ---- the Vulkan helper tier (--vk-expert-cache): the helper card's experts over Vulkan, the
+    // rows returned through host memory.  Opened LAST among the expert tiers: the ranked pairs the
+    // primary cache, a stage, a CUDA helper tier or the peer card hold are skipped, exactly like a
+    // CUDA tier's ranking, and the dispatch asks it after them, taking only the entries they left.
+    strata::core::VkExperts vk_experts;
+    if (o.vk_expert_cache > 0) {
+        if (srcp == nullptr || profile.empty() || o.expert_cache <= 0) {
+            std::fprintf(stderr, "strata generate: --vk-expert-cache needs --expert-profile "
+                                 "and the expert cache\n");
+            return 1;
+        }
+        const int vk_dev = o.vk_expert_device >= 0 ? o.vk_expert_device : remote_dev[0];
+        if (vk_dev < 0) {
+            std::fprintf(stderr, "strata generate: --vk-expert-cache has no helper CUDA device "
+                                 "(every visible device runs a layer-split stage)\n");
+            return 1;
+        }
+        std::vector<std::pair<int32_t, int32_t>> vk_ranked = profile;
+        {   // the unranked tail, expert-then-layer: the same fill order the CUDA tiers use past the profile
+            std::vector<uint8_t> seen((size_t) g.n_layers * (size_t) g.n_expert, 0);
+            for (const auto& pair : vk_ranked)
+                if (pair.first >= 0 && pair.first < g.n_layers && pair.second >= 0 && pair.second < g.n_expert)
+                    seen[(size_t) pair.first * (size_t) g.n_expert + (size_t) pair.second] = 1;
+            for (int64_t e = 0; e < g.n_expert; ++e)
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    if (!seen[(size_t) l * (size_t) g.n_expert + (size_t) e])
+                        vk_ranked.emplace_back((int32_t) l, (int32_t) e);
+        }
+        std::vector<uint8_t> vk_claimed((size_t) g.n_layers * (size_t) g.n_expert, 0);
+        for (auto& st : stages)
+            for (const auto& pr : st->profile)
+                if (st->cache.slot_of(pr.first, pr.second) >= 0)
+                    vk_claimed[(size_t) pr.first * (size_t) g.n_expert + (size_t) pr.second] = 1;
+        std::vector<const strata::core::RemoteExperts*> vk_helpers;
+        for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
+            vk_helpers.push_back(&remote_experts[(size_t) r]);
+        // an auto tier: as many ~19 MiB f32 slots as the helper's free VRAM allows, 1 GiB left free
+        int vk_slots = o.vk_expert_cache;
+        if (vk_slots == std::numeric_limits<int>::max()) {
+            const strata::core::OnDevice on(vk_dev);
+            size_t fb = 0, tb = 0;
+            if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { cudaGetLastError(); fb = 0; }
+            const uint64_t per_slot = 3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff * 4;
+            vk_slots = (int) (fb > (1536ull << 20) ? std::min<uint64_t>(2048, (fb - (1536ull << 20)) / per_slot) : 0);
+            std::fprintf(stderr, "strata generate: vk tier auto: %d slots in %.1f GiB free on CUDA%d\n",
+                         vk_slots, (double) fb / 1073741824.0, vk_dev);
+            if (vk_slots <= 0) {
+                std::fprintf(stderr, "strata generate: --vk-expert-cache auto: CUDA%d has no room for a "
+                                     "slot of the Vulkan tier (1.5 GiB headroom wanted)\n", vk_dev);
+                return 1;
+            }
+        }
+        if (!vk_experts.open(vk_dev, vk_slots, g.n_layers, g.n_expert, vk_ranked, xcache, vk_helpers, *srcp,
+                             vk_claimed, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+    }
+
     Drive drive;
     // #731 (opt-in, STRATA_DISJOINT_ADAPT=1): the adaptive tiers leave an expert a helper GPU holds out of the primary's
     // promotion candidates (it would sit in both caches).  Asked live, from the helper's own cache (RemoteExperts::holds,
@@ -10425,6 +10517,7 @@ int main(int argc, char** argv) {
     };
     for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
         drive.d.remote[drive.d.remote_count++] = &remote_experts[(size_t) r];
+    drive.d.vk = vk_experts.valid() ? &vk_experts : nullptr;
     drive.d.peer = peer.valid() ? &peer : nullptr;
     drive.d.hit_cpu_order = o.expert_cache_cpu_order;
     drive.d.split_rows = !o.no_split_rows;
@@ -19330,6 +19423,12 @@ int main(int argc, char** argv) {
                 begin_before[(size_t) r] = remote_experts[(size_t) r].ms_begin();
                 wait_before[(size_t) r] = remote_experts[(size_t) r].ms_wait();
             }
+            const int64_t vk_computed_before = vk_experts.computed();
+            const int64_t vk_launches_before = vk_experts.launched_layers();
+            const uint64_t vk_compact_before = vk_experts.returned_bytes();
+            const uint64_t vk_full_before = vk_experts.full_row_bytes();
+            const double vk_begin_before = vk_experts.ms_begin();
+            const double vk_wait_before = vk_experts.ms_wait();
             cur = ids;
             const Clock::time_point r0 = Clock::now();
             Clock::time_point read_t0 = r0;   // where the prompt pass itself starts (after a park and a restore): the SSD tier's cost rule
@@ -24159,6 +24258,16 @@ int main(int argc, char** argv) {
                              (double) (remote_experts[(size_t) r].full_row_bytes() - full_before[(size_t) r]) / 1048576.0,
                              remote_experts[(size_t) r].ms_begin() - begin_before[(size_t) r],
                              remote_experts[(size_t) r].ms_wait() - wait_before[(size_t) r]);
+            if (vk_experts.valid())
+                std::fprintf(stderr, "strata serve: Vulkan tier: %lld expert entries, %lld active layer "
+                                     "launches, %.1f MiB returned (%.1f MiB with full rows) in this "
+                                     "request; host %.0f ms staging+launching, %.0f ms waiting for it\n",
+                             (long long) (vk_experts.computed() - vk_computed_before),
+                             (long long) (vk_experts.launched_layers() - vk_launches_before),
+                             (double) (vk_experts.returned_bytes() - vk_compact_before) / 1048576.0,
+                             (double) (vk_experts.full_row_bytes() - vk_full_before) / 1048576.0,
+                             vk_experts.ms_begin() - vk_begin_before,
+                             vk_experts.ms_wait() - vk_wait_before);
             if (prefill_helper_src) {
                 const uint64_t blobs = prefill_helper_src->helper_blobs(), bytes = prefill_helper_src->helper_bytes();
                 std::fprintf(stderr, "strata serve: prefill helper source: %lld blobs / %.1f MiB taken from a helper's "
@@ -24783,7 +24892,7 @@ int main(int argc, char** argv) {
         if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         const char* fetch_off = d_res == nullptr ? "no residency table" : xcache.slots() <= 0 ? "0-slot expert cache" : o.spec_split ? "--spec-split"
                               : multi_gpu ? "a layer split" : drive.d.peer != nullptr ? "a peer tier"
-                              : drive.d.remote_count > 0 ? "helper GPUs" : nullptr;
+                              : drive.d.remote_count > 0 || drive.d.vk != nullptr ? "helper GPUs" : nullptr;
         if (fetch_off == nullptr && drive.d.pcie_num == 0 && drive.d.fs == nullptr && !ver.pcie_balance_on()) {
             ver.set_no_pcie_share(true);
             if (ver.device_hits_active())
