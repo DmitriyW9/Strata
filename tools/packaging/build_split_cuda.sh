@@ -16,8 +16,6 @@ set -eu
 SRC=${SRC:-$(cd "$(dirname "$0")/../.." && pwd)}
 B=${B:?B=<build dir>}
 CUDA=${CUDA:?CUDA=<toolkit root>}
-GG=${GG:-}      # optional override (kept for two releases): a llama.cpp checkout to take ggml from; empty: the vendored engine/third_party/strata-ggml
-ggml=""; [ -z "$GG" ] || ggml="-DSTRATA_GGML_DIR=$GG"
 ARCH=${ARCH:-86}
 ARCH2=${ARCH2:-}
 CARDS=${CARDS:-2}

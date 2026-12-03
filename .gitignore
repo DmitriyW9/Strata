@@ -136,3 +136,6 @@ node_modules/
 /tools/vk-helper/strata-vk-peer
 /tools/vk-helper/expert.spv
 /tools/vk-helper/expert_spv.h
+
+# scratch folder of local audit scripts (never committed)
+_tmp_audit/

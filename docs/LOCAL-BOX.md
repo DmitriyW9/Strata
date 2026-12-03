@@ -444,3 +444,27 @@ regression (`engine/CMakeLists.txt:302-303` passes that argument for `ctest`).
 
 After the tree move the Naive sources are in `engine/src/naive` and `engine/include/strata/naive`, the fixtures and
 the numpy oracle in `engine/tests/naive` and `terminal/tools/naive_*.py`; `docs/NAIVE.md` carries the details.
+
+## 2026-12-04: `strata/main` merge and Q4_K_XL choice
+
+The merge brings the Terminal and engine to 0.2.25 / 0.1.73. The local `strata-naive` and `strata-llama`
+(GigaChat4) paths remain separate binaries. The new deterministic mode is off by default; peer autonomous mode
+is opt-in and gated to an sm_120 main card, so it does not apply to this sm_70 + sm_89 pair. The new peer direct
+signal is also opt-in. The native-dense tensor allowlist has expanded, which may change GPU-resident weights
+for some models; its impact on this box and UD-Q4_K_XL has not been measured. This is code review, not a
+performance result.
+
+For Qwen3.8-Flash-Next-UD-Q4_K_XL, the best balanced existing profile for long prompts is
+`strata-ud-q4_k_xl.pcie-auto.json`: V100 first, 4070 SUPER second, int8 KV with 32k resident and a 262k
+maximum context. Keep the existing automatic cache and prefill choices. The saved 2026-11-06, three-run
+medians show the two mixed-GPU variants are close: at 32k they measured 25.8-26.0 s TTFT and 67.8-70.1
+decode tok/s; at 262k they measured 264.7-268.6 s TTFT and 63.1-64.6 decode tok/s. The
+`ud-q4_k_xl-ladder` report measured 24.6 s / 72.4 tok/s at 32k and 278.9 s / 62.9 tok/s at 262k. These
+older results are not an A/B of engine 0.1.73, and the small differences do not establish a general winner.
+For routine short prompts, do not send a longer context than the task needs; keep the two-card profile for
+longer prompts and memory headroom.
+
+At the time of this check, the running Qwen NVFP4 server was in the separate
+`/home/dmitriy/projects/ai/LLM/strata-nvfp4` checkout, using about 11.4/12.3 GiB on the 4070 SUPER and
+31.5/32.8 GiB on the V100. System memory had about 7 GiB available. No launch, restart, build or benchmark
+was run against that server; a same-box performance comparison on engine 0.1.73 remains outstanding.
