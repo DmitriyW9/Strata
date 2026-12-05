@@ -255,7 +255,7 @@ int NaiveGpu::upload(const NaivePool::ResidentExpert& stack, int card, std::stri
     }
     if (stack.type != kIQ2_XXS && stack.type != kIQ2_XS) {
         err = stack.name + ": the GPU tier reads IQ2_XXS and IQ2_XS, this is " +
-              std::string(ggml_type_name(stack.type));
+              std::string(gguf_type_name(stack.type));
         return -1;
     }
     if (pick_card(card) != cudaSuccess) {
@@ -300,7 +300,7 @@ int NaiveGpu::upload_from_mmap(const ExpertStack& st, const uint8_t* src, int ca
     }
     if (st.type != kIQ2_XXS && st.type != kIQ2_XS) {
         err = st.name + ": the GPU tier reads IQ2_XXS and IQ2_XS, this is " +
-              std::string(ggml_type_name(st.type));
+              std::string(gguf_type_name(st.type));
         return -1;
     }
     if (pick_card(card) != cudaSuccess) {

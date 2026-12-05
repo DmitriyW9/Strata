@@ -442,7 +442,7 @@ inline std::string check_gguf_layout(const GgufModel& model, const NaiveGeometry
         const TensorInfo* t = model.find(name, &shard);
         if (!t) return "the model has no " + name;
         if (t->type != s.type)
-            return name + " is " + t->type_name() + ", this build reads " + ggml_type_name(s.type);
+            return name + " is " + t->type_name() + ", this build reads " + gguf_type_name(s.type);
         if (t->shape.size() != s.shape.size())
             return name + " has " + std::to_string(t->shape.size()) + " dimensions, expected " +
                    std::to_string(s.shape.size());
