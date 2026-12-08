@@ -1014,8 +1014,11 @@ screenshots.
 
 ### API request monitor
 
-The Recent requests table keeps only the first 20 characters of each request's latest user message, counted after its
-leading spaces are dropped, in the last 500 request summaries in memory. Full request bodies and answers are not kept unless the API request monitor is enabled.
+The Recent requests table shows the first 20 characters of each request's latest user message, counted after its
+leading spaces are dropped, in the last 500 request summaries in memory; hovering the Request cell shows the whole
+message (no character limit) as a tooltip, read back on demand with `GET /api/preview?id=<id>`. The whole text of
+those last 500 messages is kept in memory for that tooltip; full request bodies and answers are not kept unless the
+API request monitor is enabled.
 It is off by default, because it keeps prompts and answers in memory. Turn it on with `"api_monitor": true` or
 `terminal/serve/server.py --api-monitor`; otherwise the two endpoints answer 404. `/api-monitor` shows the model state, load and unload
 controls, active and queued requests, request bodies, output, separate reasoning and response bodies, with load, queue,

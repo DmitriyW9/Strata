@@ -207,6 +207,37 @@ class Monitor(unittest.TestCase):
                                                             {"type": "text", "text": "after a blank part"}]}),
                          ("after a blank part", False))
 
+    def test_full_prompt_text_has_no_limit_and_feeds_the_preview_endpoint(self):
+        # limit=None: every character, whitespace runs collapsed - the Request tooltip shows the whole request
+        whole = "a" * 400 + "  \n  " + "б" * 400
+        self.assertEqual(self.svc.prompt_preview({"messages": [{"role": "user", "content": whole}]}, limit=None),
+                         ("a" * 400 + " " + "б" * 400, False))
+        self.assertEqual(self.svc.prompt_preview({"input": "short"}, limit=None), ("short", False))
+        # after a real request the endpoint returns it by the history row's id
+        long_prompt = "Please repeat the word strata back to me several times."
+        self.assertEqual(self.chat(messages=[{"role": "user", "content": long_prompt}])[0], 200)
+        deadline = time.monotonic() + 5
+        while not self.svc.metrics()["requests"] and time.monotonic() < deadline:
+            time.sleep(0.005)
+        row = self.svc.metrics()["requests"][0]
+        self.assertTrue(row["prompt_preview_truncated"])        # /metrics still carries only the bounded preview
+        self.assertEqual(row["prompt_preview"], long_prompt[:20])
+        code, body = self.request("/api/preview?id=" + row["id"])
+        self.assertEqual(code, 200)
+        self.assertEqual(body["text"], long_prompt)             # unbounded, no trailing ellipsis logic
+        self.assertEqual(self.request("/api/preview?id=missing")[0], 404)
+
+    def test_preview_endpoint_needs_the_api_key_like_the_others(self):
+        self.svc.api_key = "secret"
+        auth = {"Authorization": "Bearer secret"}
+        self.assertEqual(self.request("/api/preview?id=any")[0], 401)
+        self.assertEqual(self.request("/v1/chat/completions",
+                                      {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}, auth)[0], 200)
+        self.settled()
+        row = self.svc.metrics()["requests"][0]
+        self.assertEqual(self.request("/api/preview?id=" + row["id"])[0], 401)
+        self.assertEqual(self.request("/api/preview?id=" + row["id"], headers=auth)[0], 200)
+
     def test_queue_wait_and_loading_are_attributed_separately(self):
         self.engine.unload()
         entered, release = threading.Event(), threading.Event()

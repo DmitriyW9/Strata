@@ -4653,6 +4653,10 @@ class Service:
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
         self.request_trace = threading.local()
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
+        # The Request column's tooltip shows the whole text, but /metrics keeps only the bounded preview, so the
+        # full text lives here by history request id and GET /api/preview?id= reads it back. Bounded to the same
+        # 500 as the history: a long prompt is kept only while its row is on the page.
+        self._prompt_full = collections.OrderedDict()
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
@@ -5704,9 +5708,11 @@ class Service:
         return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
 
     @staticmethod
-    def prompt_preview(req):
-        """Return at most 20 visible characters of the latest user text for the Recent requests table.
-        Leading whitespace is dropped before the 20 characters are counted."""
+    def prompt_preview(req, limit=20):
+        """Return the latest user text for the Recent requests table: at most `limit` visible characters when
+        `limit` is a number (20 by default), or all of it when `limit` is None. Leading whitespace is dropped
+        before the characters are counted, and runs of whitespace (including newlines) collapse to one space, so
+        the whole text stays readable in a cell tooltip. Returns (text, truncated)."""
         def text_segments(value):
             if isinstance(value, str):
                 yield value
@@ -5735,8 +5741,8 @@ class Service:
                         chars.append(" ")
                         pending_space = False
                     chars.append(char)
-                    if len(chars) > 20:
-                        return "".join(chars[:20]), True
+                    if limit is not None and len(chars) > limit:
+                        return "".join(chars[:limit]), True
             return "".join(chars), False
 
         messages = req.get("messages")
@@ -5775,6 +5781,8 @@ class Service:
     def begin_request(self, path, req):
         """#332: an API monitor record is optional; the bounded prompt preview feeds the Recent requests table."""
         self.request_trace.prompt_preview, self.request_trace.prompt_preview_truncated = self.prompt_preview(req)
+        # the whole text (no character limit) for the Request column's tooltip; GET /api/preview?id= reads it back
+        self.request_trace.prompt_full = self.prompt_preview(req, limit=None)[0]
         if not self.api_monitor:
             return None
         inp, inp_truncated = self._bounded_pretty_json(req)
@@ -7129,6 +7137,10 @@ class Service:
                             if getattr(self.engine, "ling32_engine", False) is True:       # Ling-3.2-Air: the memory tier's numbers of this request (serve/ling32_kind.py stats_view)
                                 record["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), last, getattr(self.engine, "stat", None))["last_request"]
                             self.history.append(record)
+                            # the whole prompt text for the Request tooltip, kept as long as the row is in the history
+                            self._prompt_full[request_id] = getattr(self.request_trace, "prompt_full", "")
+                            while len(self._prompt_full) > self.history.maxlen:
+                                self._prompt_full.popitem(last=False)
                             if not admission_rejected:                  # #3040: a refused admission did no work
                                 t = self.totals
                                 t["requests"] += 1
@@ -8243,6 +8255,14 @@ def make_handler(svc: Service):
                                                         "mem_total": None, "util": None, "temp": None, "power": None})
                     self._json(200, snapshot)
                 return
+            if path == "/api/preview":                       # the whole prompt text of one history row, for the Monitor's tooltip
+                if self._authorized():
+                    request_id = parse_qs(urlsplit(self.path).query).get("id", [None])[0]
+                    text = svc._prompt_full.get(request_id) if request_id else None
+                    self._json(404 if text is None else 200,
+                               {"error": {"message": "request no longer retained"}} if text is None else
+                               {"id": request_id, "text": text})
+                return
             if path == "/api/requests" and svc.api_monitor:
                 if self._authorized():
                     request_id = parse_qs(urlsplit(self.path).query).get("id", [None])[0]
@@ -8614,6 +8634,7 @@ def make_handler(svc: Service):
                     svc.request_trace.record = None
                 svc.request_trace.prompt_preview = ""
                 svc.request_trace.prompt_preview_truncated = False
+                svc.request_trace.prompt_full = ""
 
         def _images(self, req):
             """POST /v1/images/generations (serve/images.py): one sd-cli job in the GPU's turn."""
