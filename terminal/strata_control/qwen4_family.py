@@ -258,6 +258,8 @@ LOOP_HELP = LOOP_WORDS
 LOOP_READY = {("strata", "cuda"): True, ("strata", "hip"): True, ("strata", "metal"): True,
               ("gguf", "cuda"): True, ("gguf", "hip"): False, ("gguf", "metal"): True}
 LOOP_MTP_NOTE = "The draft layer is off while Loop (2 steps) is on."
+LOOP_KEEPS_DRAFT_ENV = "STRATA_LOOP_KEEPS_DRAFT"   # the person's override (1/true/yes/on): the Loop AND a named DFlash2 run together, in place of the draft layer stepping aside.  Unmeasured by Q4-LOOP: the server keeps both flag sets and says so.  Absent: the release behaviour, unchanged.
+LOOP_KEEPS_DRAFT_NOTE = "Loop (2 steps) runs together with DFlash2 (STRATA_LOOP_KEEPS_DRAFT): unmeasured by Q4-LOOP; the draft layer would normally step aside."
 LOOP_ONE_REQUEST_NOTE = "Loop (2 steps) runs one request at a time."
 LOOP_COMING_NOTE = "Loop (2 steps) is coming: its engine support is not in this release yet, so it stays off."
 LOOP_COMING_LABEL = "Loop (2 steps) - coming soon"
@@ -653,10 +655,19 @@ def parallel_args(n, build=None, backend=None, loop_on=False, *, env: dict | Non
     return [STRATA_BUILD_FLAGS["parallel"], str(min(n, PARALLEL_MAX))]
 
 
+def loop_keeps_draft_on(*, env: dict | None = None) -> bool:
+    """Is the person's STRATA_LOOP_KEEPS_DRAFT override on (the Loop AND a named DFlash2 run together)?  Reads the `env` given (the server's child_env, which carries the run config's "env"), else the process environment."""
+    src = os.environ if env is None else env
+    return str(src.get(LOOP_KEEPS_DRAFT_ENV, "")).strip().lower() in ("1", "true", "yes", "on")
+
+
 def loop_drops_mtp(build, backend=None, loop=None, *, env: dict | None = None, components=None) -> bool:
     """Does the Loop stand in for the draft layer?  Yes on the GGUF build (CUDA, Metal: Q4-LOOP has not run the MTP drafter together with --loop-adapter on the `strata` engine), on a .strata tier
     running on main `strata` (CUDA / HIP / SYCL), and on a .strata tier on the standalone strata-q4-lite (the engine turns it off with the Loop); NOT on a .strata tier on a Mac (measured: MTP works there with the Loop).
-    The start has no `--mtp` and, where it needs one (the GGUF pack), the plain `--spec 2`.  `loop` is the Loop file's path or None (Loop off: nothing changes)."""
+    The start has no `--mtp` and, where it needs one (the GGUF pack), the plain `--spec 2`.  `loop` is the Loop file's path or None (Loop off: nothing changes).
+    Returns False when STRATA_LOOP_KEEPS_DRAFT=1 (the person's override: Loop and DFlash2 run together, unmeasured by Q4-LOOP)."""
+    if loop_keeps_draft_on(env=env):
+        return False
     return bool(loop) and loop_ready(build, backend, env=env, components=components) and (is_gguf_build(build) or uses_standalone_host(build, backend, env=env, components=components) or uses_main_converter(build, backend, env=env, components=components))
 
 

@@ -310,17 +310,25 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         mtp = None
     loop_file = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     main_env_override = {qwen4_family.QWEN4_ON_MAIN_ENV: "1"} if main_conv else None
-    if qwen4_family.loop_drops_mtp(build, be, loop_file and Path(str(loop_file)).is_file() and loop_file, env=main_env_override):       # the GGUF build's / main-route Loop is on: no --mtp
+    drops_env = dict(main_env_override or {})
+    drops_env.update(cfg.get("env") or {})                          # STRATA_LOOP_KEEPS_DRAFT may live in the config's "env": the server reads it there too
+    keeps_both = qwen4_family.loop_keeps_draft_on(env=drops_env)       # the person's override, in the config's "env" or the server's own environment
+    if qwen4_family.loop_drops_mtp(build, be, loop_file and Path(str(loop_file)).is_file() and loop_file, env=drops_env or None):       # the GGUF build's / main-route Loop is on: no --mtp
         had = "--mtp" in args or bool(mtp) or df2_active
         if df2_active:
             from strata_control import drafting
-            args = drafting.strip_draft_flags(args)
-            df2_active = False
-            if announce:
-                drafting.remember_note(drafting.NOT_HERE)
-        args = _without(args, ("--mtp", "--spec", "--spec-min-p")) + qwen4_family.GGUF_PLAIN_SPEC
+            if keeps_both:       # the person's override: Loop AND DFlash2 together, the flags stay (unmeasured by Q4-LOOP)
+                if announce:
+                    print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_KEEPS_DRAFT_NOTE}", flush=True)
+            else:
+                args = drafting.strip_draft_flags(args)
+                df2_active = False
+                if announce:
+                    drafting.remember_note(drafting.NOT_HERE)
+        if not (df2_active and keeps_both):
+            args = _without(args, ("--mtp", "--spec", "--spec-min-p")) + qwen4_family.GGUF_PLAIN_SPEC
         mtp = None
-        if had and announce:
+        if had and not df2_active and announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_MTP_NOTE}", flush=True)
     if mtp and str(cfg.get(qwen4_family.MTP_MODE_KEY) or "auto").lower() != "off":
         if info is not None and str(info.get("mtp", "1")) == "0":
