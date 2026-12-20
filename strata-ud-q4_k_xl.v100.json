@@ -24,7 +24,7 @@
   "--mtp-draft-vocab",
   "/home/dmitriy/projects/ai/LLM/Strata/terminal/data/draft_vocab_cyrillic.bin",
   "--max-context",
-  "262144",
+  "120000",
   "--kv",
   "int8",
   "--kv-resident",
@@ -32,8 +32,6 @@
   "--vision",
   "--vram-reserve-mib",
   "700",
-  "--vram-reserve-later-mib",
-  "2048",
   "--ple-io",
   "direct"
  ],
@@ -55,7 +53,7 @@
   "STRATA_MTP_KEEP": "1"
  },
  "gpu": [
-  1
+  0
  ],
  "gpus_asked": true,
  "open_browser": false,
