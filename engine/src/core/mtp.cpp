@@ -856,7 +856,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             }
             std::shared_ptr<SharedKvBinding> mtp_bind;
             if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring,
-                               kv_arena_, &mtp_bind, 0) == 0) {
+                               /*kv_host=*/true, kv_arena_, &mtp_bind, 0) == 0) {
                 qsa_set_kv_int8(kv_int8_was);
                 qsa_set_kv_hybrid(kv_hybrid_was);
                 err = "mtp: shared K/V state init failed";
