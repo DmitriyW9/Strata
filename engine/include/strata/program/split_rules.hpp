@@ -40,6 +40,15 @@ inline bool decode_guard(double candidate_ms, double reference_ms, double epsilo
     return candidate_ms <= reference_ms + epsilon_ms;
 }
 
+/// Which entry of the engine's GpuStage list (`stages`, one per later stage on its own GPU) stage `st` of a layer split
+/// uses, or -1 when it has none of its own: stage 0 (CUDA0's own state), a split whose stages all run on one GPU
+/// (`--layer-split K` with one card: `split_same`, `stages` stays empty while the split still has two stages), and an index
+/// the list does not reach.  A stage without an entry runs on CUDA0 and takes CUDA0's values (its PCIe share, ...).
+inline int stage_gpu_index(int st, bool split_same, size_t n_gpu_stages) {
+    if (st <= 0 || split_same) return -1;
+    return (size_t) st - 1 < n_gpu_stages ? st - 1 : -1;
+}
+
 /// The restriction only makes sense when the model has the layers for it.
 inline bool restriction_possible(int64_t n_layers, int stages) {
     return stages >= 2 && n_layers >= kMinStageLayers * stages;
