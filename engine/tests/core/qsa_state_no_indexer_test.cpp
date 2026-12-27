@@ -64,7 +64,8 @@ int main() {
         CHECK(cudaMalloc(&base, sb_no_idx) == cudaSuccess);
         QsaState shared_rope{};
         QsaState st;
-        const uint64_t used = qsa_state_init(g, max_cells, base, st, &shared_rope, 0, nullptr, nullptr, -1, false);
+        const uint64_t used =
+            qsa_state_init(g, max_cells, base, st, &shared_rope, 0, /*kv_host=*/true, nullptr, nullptr, -1, false);
         CHECK(used > 0 && used <= sb_no_idx);
         CHECK(st.kv_mode == 0);
         CHECK(st.idx_pooled != nullptr);

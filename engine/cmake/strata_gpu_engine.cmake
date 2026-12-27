@@ -22,6 +22,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
   # linker error ("unresolved external symbol cudaGraphInstantiate") names the function rather than the cause.
   target_link_libraries(strata_core PUBLIC strata_plan strata_warnings ${_strata_gpu_runtime_target} ${CMAKE_DL_LIBS})
+  # src/core/pinned.cu (the NUMA arena slices, STRATA_NUMA_ARENA, since ad4c565e8) calls
+  # kernels::cpu::expert_layout(): a real core -> kernels_cpu edge.  Declaring it here keeps CMake placing
+  # strata_kernels_cpu directly after every strata_core entry on the link line, including the repeated
+  # groups one-pass linkers produce for the static closure (#6731's rule, applied to the dependency graph).
+  target_link_libraries(strata_core PUBLIC strata_kernels_cpu)
 
   add_executable(strata-device src/core/device_main.cpp)
   target_link_libraries(strata-device PRIVATE strata_core)
