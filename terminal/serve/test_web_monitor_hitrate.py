@@ -27,7 +27,8 @@ class WebTable(unittest.TestCase):
         cache = "".join(f"promptFullCache.set({json.dumps(k)}, {json.dumps(v)});\n"
                         for k, v in (full_cache or {}).items())
         script = ("const els = {}; const $ = (id) => (els[id] ||= {id, innerHTML: '', hidden: false});\n"
-                  "const esc = (s) => String(s); const fmt = (n, d = 0) => (n == null ? '–' : Number(n).toFixed(d)); let reqShowAll = false;\n"
+                  "const esc = (s) => String(s); const fmt = (n, d = 0) => (n == null ? '–' : Number(n).toFixed(d));\n"
+                  "const requestTime = new Intl.DateTimeFormat(undefined, {hour:'2-digit', minute:'2-digit', second:'2-digit'}); let reqShowAll = false;\n"
                   "const promptFullCache = new Map(); let reqTableHtml = null;\n"
                   f"{cache}"
                   f"function run(requests) {{\n{requests_block(app)}\n}}\nrun({json.dumps(requests)});\n"
