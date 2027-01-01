@@ -55,6 +55,7 @@
   "/usr/local/cuda-12.9/lib64"
  ],
  "host": "0.0.0.0",
+  "allowed_hosts": "ds-neuro",
  "port": 8080,
  "cuda": 12,
  "env": {
