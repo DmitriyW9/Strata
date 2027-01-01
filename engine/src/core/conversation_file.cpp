@@ -36,11 +36,12 @@
 #include <unistd.h>
 #endif
 
-// Format v1 stores integers and floats as this machine holds them in memory; it is defined as little-endian with
-// IEEE-754 floats, so a build where that is not the memory layout is refused rather than writing another format.
-static_assert(std::endian::native == std::endian::little, "session files (format v1) are little-endian only");
+// Session files (format v1, and v3 when a layer split is in use) store integers and floats as this machine holds
+// them in memory; they are defined as little-endian with IEEE-754 floats, so a build where that is not the memory
+// layout is refused rather than writing another format.
+static_assert(std::endian::native == std::endian::little, "session files (v1/v3) are little-endian only");
 static_assert(std::numeric_limits<float>::is_iec559 && std::numeric_limits<double>::is_iec559,
-              "session files (format v1) need IEEE-754 floats");
+              "session files (v1/v3) need IEEE-754 floats");
 
 namespace strata::core {
 namespace {
@@ -48,7 +49,8 @@ constexpr char kMagic[8] = {'S', 'T', 'R', 'S', 'E', 'S', 'S', '\x01'};
 constexpr char kEnd[8] = {'S', 'T', 'R', 'S', 'E', 'N', 'D', '\x01'};
 constexpr uint32_t kVersion = 1;          // the running state is fp32 in every checkpoint
 constexpr uint32_t kVersionCoded = 2;     // a checkpoint says how its running state is stored (state_codec.hpp)
-constexpr uint32_t kVersionStages = 3;    // a file that carries stage_images (a multi-GPU split); v2's codec field too when coded
+constexpr uint32_t kVersionStages = 3;    // split image without codec fields
+constexpr uint32_t kVersionStagesCoded = 4; // split image with codec fields
 constexpr size_t kHeader = 64, kTrailer = 16;
 
 // Progress for a transfer: one report after every block that was handed to (or read from) the OS, whatever its size
@@ -435,6 +437,9 @@ public:
         const bool ok = ::close(fd_) == 0;
         if (!ok) { kind_ = errno_kind(errno); error_ = std::strerror(errno); }
         fd_ = -1;
+#if defined(__APPLE__) && defined(F_NOCACHE) && defined(STRATA_Q4_LITE)
+        direct_ = nocache_ = false;
+#endif
         return ok;
     }
     const std::string& error() const { return error_; }
@@ -446,7 +451,18 @@ private:
     // O_DIRECT is switched on the open descriptor: a filesystem that refuses it (EINVAL, e.g. tmpfs) keeps buffered
     // I/O, and the file is never opened twice
     void try_direct() {
+#if defined(__APPLE__) && defined(F_NOCACHE) && defined(STRATA_Q4_LITE)
+        // #11858: F_NOCACHE keeps macOS session spill writes and reads out of the unified buffer cache
+        // without direct-I/O alignment padding; STRATA_SESSION_BUFFERED=1 disables it.
+        if (buffered_forced()) return;
+        if (::fcntl(fd_, F_NOCACHE, 1) == 0) {
+            nocache_ = true;
+            return;
+        }
+        if (O_DIRECT == 0) return;
+#else
         if (O_DIRECT == 0 || buffered_forced()) return;
+#endif
         const int fl = ::fcntl(fd_, F_GETFL);
         direct_ = fl >= 0 && ::fcntl(fd_, F_SETFL, fl | O_DIRECT) == 0;
     }
@@ -458,6 +474,9 @@ private:
     }
     int fd_ = -1;
     bool direct_ = false, missing_ = false, refused_ = false;
+#if defined(__APPLE__) && defined(F_NOCACHE) && defined(STRATA_Q4_LITE)
+    bool nocache_ = false;
+#endif
     SessionError kind_ = SessionError::io;
     std::string error_;
 };
@@ -782,7 +801,12 @@ struct In {
         const uint64_t limit = kv_layer < kvb.size() ? kvb[kv_layer][part] : UINT64_MAX;
         if (!count(n, 1, limit)) return false;
         b = {};
+#if defined(STRATA_Q4_LITE)
+        // raw fills each segment before hashing it. A failed read discards the private image.
+        b.resize_for_overwrite((size_t) n);
+#else
         b.resize((size_t) n);
+#endif
         return b.visit(0, b.size(), [&](uint8_t* p, size_t c, size_t) { return raw(p, c); });
     }
 };
@@ -858,9 +882,8 @@ bool get_payload(In& in, SavedConversation& s, uint32_t version) {
     if (!get_stage(in, s, want0, in.limits.max_kv_layers)) return false;
     if (version < kVersionStages) return true;   // format v1: no stage section, stage_images stays empty
     uint64_t n = 0;
-    // a stage block is at least 18*8 geometry + 3*8 range/cvec + a live checkpoint (>=72, as in get_stage: a saved
-    // stage carries the conversation's ids and an image) + 8 empty checkpoint list + 8 empty K/V list = 256 bytes
-    if (!in.count(n, 256, in.limits.max_stages)) return false;
+    // Geometry, range/cvec, an empty checkpoint, and two empty list counts.
+    if (!in.count(n, 248, in.limits.max_stages)) return false;
     s.stage_images.resize((size_t) n);
     for (size_t k = 0; k < (size_t) n; ++k) {
         const bool bounded = k < in.limits.stage_limits.size();
@@ -873,9 +896,12 @@ bool get_payload(In& in, SavedConversation& s, uint32_t version) {
     return true;
 }
 
+// put_checkpoint has no room for stage_parts, and a stage image is written by put_stage like stage 0, so a
+// checkpoint carrying split parts anywhere in the payload - top level or in a later stage - cannot round-trip.
 bool has_stage_parts(const SavedConversation& s) {
     if (!s.live.stage_parts.empty()) return true;
     for (const auto& c : s.checkpoints) if (!c.stage_parts.empty()) return true;
+    for (const auto& st : s.stage_images) if (has_stage_parts(st)) return true;
     return false;
 }
 
@@ -884,6 +910,7 @@ bool has_stage_parts(const SavedConversation& s) {
 bool any_coded(const SavedConversation& s) {
     if (s.live.state_codec != 0) return true;
     for (const auto& c : s.checkpoints) if (c.state_codec != 0) return true;
+    for (const auto& stage : s.stage_images) if (any_coded(stage)) return true;
     return false;
 }
 
@@ -891,7 +918,7 @@ bool any_coded(const SavedConversation& s) {
 // header_hash:u64 (session_hash64 of bytes 0..55, seed 0)
 // v2 adds one u64 at the front of every checkpoint record: how that checkpoint's running state is stored. A v1 file
 // has none and is fp32 throughout, which is what it has always been.  v3 adds the stage_images section (a multi-GPU
-// split); its records carry the v2 codec field too when the state is coded.
+// split); v4 carries both the stage section and the codec fields.
 void header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t payload, uint32_t version) {
     std::memset(h, 0, kHeader);
     std::memcpy(h, kMagic, 8);
@@ -1152,6 +1179,7 @@ uint64_t session_read_max_file_bytes(const SessionReadLimits& l) {
     uint64_t cp = sat_add(16, sat_mul(l.max_tokens, 4 + 16));
     for (uint64_t b : l.max_state_bytes) cp = sat_add(cp, sat_add(8, b));
     cp = sat_add(cp, 8);
+    cp = sat_add(cp, 8); // optional codec field
     uint64_t n = kHeader + kTrailer + 18 * 8 + 3 * 8;             // geometry, layer range, cvec
     n = sat_add(n, cp);                                            // live
     n = sat_add(n, sat_add(8, sat_mul(l.max_checkpoints, cp)));    // checkpoints
@@ -1163,7 +1191,7 @@ uint64_t session_read_max_file_bytes(const SessionReadLimits& l) {
     // The stage section (format v3) is bounded only when the caller bounds it: max_stages closed and a complete,
     // closed SessionStageLimits for each stage.  Without them the bound covers a v1 file only; a v3 file read under
     // such limits is refused by the size check (fail closed) - the engine supplies stage_limits for a multi-GPU read.
-    if (l.max_stages != open && l.stage_limits.size() >= l.max_stages) {
+    if (l.max_stages > 0 && l.max_stages != open && l.stage_limits.size() >= l.max_stages) {
         n = sat_add(n, 8);   // the stage count itself
         for (uint64_t k = 0; k < l.max_stages; ++k) {
             const auto& sl = l.stage_limits[(size_t) k];
@@ -1171,6 +1199,7 @@ uint64_t session_read_max_file_bytes(const SessionReadLimits& l) {
             uint64_t scp = sat_add(16, sat_mul(l.max_tokens, 4 + 16));   // same token/image bound as stage 0
             for (uint64_t b : sl.max_state_bytes) scp = sat_add(scp, sat_add(8, b));
             scp = sat_add(scp, 8);
+            scp = sat_add(scp, 8); // optional codec field
             n = sat_add(n, 18 * 8 + 3 * 8);                              // geometry, layer range, cvec
             n = sat_add(n, scp);                                         // live
             n = sat_add(n, sat_add(8, sat_mul(l.max_checkpoints, scp))); // checkpoints
@@ -1213,7 +1242,8 @@ bool write_impl(const std::string& path, const SavedConversation& image,
             if (!si.kv.empty()) { error = "session file: K/V given both in the image and as sources"; return false; }
     }
     const bool coded = any_coded(image);
-    const uint32_t version = !image.stage_images.empty() ? kVersionStages : (coded ? kVersionCoded : kVersion);
+    const uint32_t version = !image.stage_images.empty() ? (coded ? kVersionStagesCoded : kVersionStages)
+                                                        : (coded ? kVersionCoded : kVersion);
     Out sizing;
     sizing.coded = coded;
     put_payload(sizing, image, kv_stages);
@@ -1223,6 +1253,10 @@ bool write_impl(const std::string& path, const SavedConversation& image,
         return false;
     }
     const uint64_t payload = sizing.n, total = kHeader + payload + kTrailer;
+#if defined(STRATA_Q4_LITE)
+    if (!session_space_ok(path, total, opt, error, &st.error)) return false;
+    st.error = SessionError::io;
+#else
     st.error = SessionError::io;
     if (opt.min_free_bytes) {
         uint64_t avail = 0;
@@ -1235,6 +1269,7 @@ bool write_impl(const std::string& path, const SavedConversation& image,
             return false;
         }
     }
+#endif
     Publisher pub;
     if (!pub.open(path, error)) { st.error = pub.kind(); return false; }
     RawFile raw;
@@ -1302,6 +1337,27 @@ bool write_guarded(const std::string& path, const SavedConversation& image,
     return ok;
 }
 } // namespace
+
+#if defined(STRATA_Q4_LITE)
+bool session_space_ok(const std::string& path, uint64_t need, const SessionWriteOptions& opt, std::string& error,
+                      SessionError* kind, uint64_t* available, uint64_t freed) {
+    if (!opt.min_free_bytes) return true;
+    uint64_t avail = 0;
+    if (!(opt.free_space ? opt.free_space(path, avail) : free_space(path, avail))) {
+        if (kind) *kind = SessionError::io;
+        error = "session file: cannot read the free disk space for " + path;
+        return false;
+    }
+    if (available) *available = avail;
+    if (avail + freed < need || avail + freed - need < opt.min_free_bytes) {
+        if (kind) *kind = SessionError::storage;
+        error = "session file: not enough disk space (" + std::to_string(need >> 20) + " MiB plus a reserve of " +
+                std::to_string(opt.min_free_bytes >> 20) + " MiB needed, " + std::to_string(avail >> 20) + " MiB free)";
+        return false;
+    }
+    return true;
+}
+#endif
 
 std::vector<ConversationCheckpoint> session_checkpoints_to_save(const std::vector<ConversationCheckpoint>& chain) {
     const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain);
@@ -1425,7 +1481,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     std::memcpy(&r0, h + 40, 8); std::memcpy(&r1, h + 48, 8); std::memcpy(&hh, h + 56, 8);
     if (std::memcmp(h, kMagic, 8) != 0) { error = "session file: not a Strata session file (magic)"; return false; }
     if (hh != session_hash64(h, 56, 0)) { error = "session file: header checksum mismatch"; return false; }
-    if (version != kVersion && version != kVersionCoded && version != kVersionStages) {
+    if (version != kVersion && version != kVersionCoded && version != kVersionStages && version != kVersionStagesCoded) {
         error = "session file: unsupported version " + std::to_string(version);
         return false;
     }
@@ -1447,7 +1503,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     }
     SavedConversation parsed;
     In in{&f, SessionHasher(0), payload, error, limits};
-    in.coded = version >= kVersionCoded;   // v2 and v3 carry the codec field when the state is coded
+    in.coded = version == kVersionCoded || version == kVersionStagesCoded;
     if (!get_payload(in, parsed, version)) { st.error = in.kind; return false; }
     if (in.left) { error = "session file: payload has " + std::to_string(in.left) + " unparsed bytes"; return false; }
     uint8_t t[kTrailer];
